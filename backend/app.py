@@ -3,26 +3,28 @@ import io
 import json
 import time
 from pathlib import Path
-from typing import Optional
 from fastapi import FastAPI, File, UploadFile, HTTPException, Query
 from fastapi.responses import Response, FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
-from PIL import Image, UnidentifiedImageError
+from PIL import Image
 from backend.analyzer import analyze_image
 from backend.router import choose_pipeline, route
 from backend.pipelines import run_pipeline, PipelineResult, run_model_enhancement
 from backend.quality import score_candidate
 from backend.model_registry import capabilities, registry, torch_device
+from backend.upload_validation import (
+    ALLOWED_MIMES,
+    MAX_DECODE_PIXELS,
+    MAX_UPLOAD_BYTES,
+    read_limited_upload,
+    validate_and_decode as _validate_and_decode,
+)
 
 app = FastAPI(title="Image Upscale Lab", version="0.6.0")
 STATIC = Path(__file__).parent / "static"
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
-MAX_UPLOAD_BYTES = 50 * 1024 * 1024
-MAX_DECODE_PIXELS = 50_000_000
-ALLOWED_MIMES = {"image/jpeg", "image/png", "image/webp", "image/tiff"}
-ALLOWED_FORMATS = {"jpeg", "png", "webp", "tiff"}
 
 app.add_middleware(
     CORSMiddleware,
@@ -30,27 +32,6 @@ app.add_middleware(
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
-
-
-def _validate_and_decode(data: bytes, declared_mime: Optional[str] = None) -> Image.Image:
-    if len(data) > MAX_UPLOAD_BYTES:
-        raise HTTPException(413, f"File too large (max {MAX_UPLOAD_BYTES // (1024 * 1024)} MB)")
-    if declared_mime and declared_mime not in ALLOWED_MIMES:
-        raise HTTPException(415, f"Unsupported file type: {declared_mime}. Allowed: {', '.join(sorted(ALLOWED_MIMES))}")
-    Image.MAX_IMAGE_PIXELS = None
-    try:
-        image = Image.open(io.BytesIO(data))
-        image.load()
-    except UnidentifiedImageError:
-        raise HTTPException(400, "File is not a recognized image")
-    except Exception as exc:
-        raise HTTPException(400, f"Failed to decode image: {str(exc)}") from exc
-    if image.format and image.format.lower() not in ALLOWED_FORMATS:
-        raise HTTPException(415, f'Detected format "{image.format}" is not supported')
-    pixels = image.width * image.height
-    if pixels > MAX_DECODE_PIXELS:
-        raise HTTPException(400, f"Image too large: {pixels:,} pixels (max {MAX_DECODE_PIXELS:,})")
-    return image.convert("RGB")
 
 
 def _strip_metadata(img: Image.Image) -> Image.Image:
@@ -77,14 +58,14 @@ def get_capabilities():
 
 @app.post("/analyze")
 async def analyze(file: UploadFile = File(...)):
-    data = await file.read()
+    data = await read_limited_upload(file)
     image = _validate_and_decode(data, file.content_type)
     return analyze_image(image)
 
 
 @app.post("/route")
 async def get_route(file: UploadFile = File(...), mode: str = "auto"):
-    data = await file.read()
+    data = await read_limited_upload(file)
     image = _validate_and_decode(data, file.content_type)
     analysis = analyze_image(image)
     decision = route(analysis, mode=mode)
@@ -107,7 +88,7 @@ async def enhance(
     strip_metadata: bool = Query(True),
     evaluate: bool = Query(False),
 ):
-    data = await file.read()
+    data = await read_limited_upload(file)
     image = _validate_and_decode(data, file.content_type)
     analysis = analyze_image(image)
     pipeline = choose_pipeline(analysis, mode=mode, scale=scale)
@@ -155,7 +136,7 @@ async def enhance_with_model(
     evaluate: bool = Query(False),
 ):
     """Enhance with a specific model (not auto-routed). For candidate engine."""
-    data = await file.read()
+    data = await read_limited_upload(file)
     image = _validate_and_decode(data, file.content_type)
     try:
         result = run_model_enhancement(image, model_id, scale=scale, fidelity=fidelity)
@@ -193,8 +174,8 @@ async def quality(
     original: UploadFile = File(...),
     enhanced: UploadFile = File(...),
 ):
-    orig_data = await original.read()
-    enh_data = await enhanced.read()
+    orig_data = await read_limited_upload(original)
+    enh_data = await read_limited_upload(enhanced)
     orig_img = _validate_and_decode(orig_data, original.content_type)
     enh_img = _validate_and_decode(enh_data, enhanced.content_type)
     return score_candidate(orig_img, enh_img)
@@ -220,7 +201,7 @@ async def run_candidates(
     """Run multiple available models and return ranked candidates."""
     from backend.model_adapter import ModelStatus
 
-    data = await file.read()
+    data = await read_limited_upload(file)
     image = _validate_and_decode(data, file.content_type)
     analysis = analyze_image(image)
 
